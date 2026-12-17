@@ -88,6 +88,7 @@ import { PartialStatusObject } from './call-interface';
 import { CallEventTracker } from './transport';
 import { Socket } from 'net';
 import { Duplex } from 'stream';
+import { GRPC_NODE_DEBUG_SEND_ERROR_DETAILS } from './environment';
 
 const UNLIMITED_CONNECTION_AGE_MS = ~(1 << 31);
 const KEEPALIVE_MAX_TIME_MS = ~(1 << 31);
@@ -192,8 +193,8 @@ interface ChannelzSessionInfo {
   messagesSent: number;
   messagesReceived: number;
   keepAlivesSent: number;
-  lastMessageSentTimestamp: Date | null;
-  lastMessageReceivedTimestamp: Date | null;
+  lastMessageSentTimestamp: number | null;
+  lastMessageReceivedTimestamp: number | null;
 }
 
 /**
@@ -1406,13 +1407,13 @@ export class Server {
       addMessageSent: () => {
         if (channelzSessionInfo) {
           channelzSessionInfo.messagesSent += 1;
-          channelzSessionInfo.lastMessageSentTimestamp = new Date();
+          channelzSessionInfo.lastMessageSentTimestamp = Date.now();
         }
       },
       addMessageReceived: () => {
         if (channelzSessionInfo) {
           channelzSessionInfo.messagesReceived += 1;
-          channelzSessionInfo.lastMessageReceivedTimestamp = new Date();
+          channelzSessionInfo.lastMessageReceivedTimestamp = Date.now();
         }
       },
       onCallEnd: status => {
@@ -1651,7 +1652,7 @@ export class Server {
               if (err) {
                 this.keepaliveTrace('Ping failed with error: ' + err.message);
                 sessionClosedByServer = true;
-                session.close();
+                session.destroy();
               } else {
                 this.keepaliveTrace('Received ping response');
                 maybeStartKeepalivePingTimer();
@@ -1673,7 +1674,7 @@ export class Server {
             'Connection dropped due to ping send error: ' + pingSendError
           );
           sessionClosedByServer = true;
-          session.close();
+          session.destroy();
           return;
         }
 
@@ -1682,7 +1683,7 @@ export class Server {
           this.keepaliveTrace('Ping timeout passed without response');
           this.trace('Connection dropped by keepalive timeout');
           sessionClosedByServer = true;
-          session.close();
+          session.destroy();
         }, this.keepaliveTimeoutMs);
         keepaliveTimer.unref?.();
       };
@@ -1845,7 +1846,7 @@ export class Server {
                     duration
                 );
                 sessionClosedByServer = true;
-                session.close();
+                session.destroy();
               } else {
                 this.keepaliveTrace('Received ping response');
                 maybeStartKeepalivePingTimer();
@@ -1868,7 +1869,7 @@ export class Server {
             'Connection dropped due to ping send error: ' + pingSendError
           );
           sessionClosedByServer = true;
-          session.close();
+          session.destroy();
           return;
         }
 
@@ -1882,7 +1883,7 @@ export class Server {
             'Connection dropped by keepalive timeout from ' + clientAddress
           );
           sessionClosedByServer = true;
-          session.close();
+          session.destroy();
         }, this.keepaliveTimeoutMs);
         keepaliveTimeout.unref?.();
       };
@@ -2080,11 +2081,17 @@ async function handleUnary<RequestType, ResponseType>(
       try {
         handler.func(stream, respond);
       } catch (err) {
+        let details: string;
+        if (GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+          details = `Server method handler threw error ${
+            (err as Error).message
+          }`;
+        } else {
+          details = 'Unknown error';
+        }
         call.sendStatus({
           code: Status.UNKNOWN,
-          details: `Server method handler threw error ${
-            (err as Error).message
-          }`,
+          details: details,
           metadata: null,
         });
       }
@@ -2129,11 +2136,17 @@ function handleClientStreaming<RequestType, ResponseType>(
       try {
         handler.func(stream, respond);
       } catch (err) {
+        let details: string;
+        if (GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+          details = `Server method handler threw error ${
+            (err as Error).message
+          }`;
+        } else {
+          details = 'Unknown error';
+        }
         call.sendStatus({
           code: Status.UNKNOWN,
-          details: `Server method handler threw error ${
-            (err as Error).message
-          }`,
+          details: details,
           metadata: null,
         });
       }
@@ -2197,11 +2210,17 @@ function handleServerStreaming<RequestType, ResponseType>(
       try {
         handler.func(stream);
       } catch (err) {
+        let details: string;
+        if (GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+          details = `Server method handler threw error ${
+            (err as Error).message
+          }`;
+        } else {
+          details = 'Unknown error';
+        }
         call.sendStatus({
           code: Status.UNKNOWN,
-          details: `Server method handler threw error ${
-            (err as Error).message
-          }`,
+          details: details,
           metadata: null,
         });
       }
@@ -2228,11 +2247,17 @@ function handleBidiStreaming<RequestType, ResponseType>(
       try {
         handler.func(stream);
       } catch (err) {
+        let details: string;
+        if (GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+          details = `Server method handler threw error ${
+            (err as Error).message
+          }`;
+        } else {
+          details = 'Unknown error';
+        }
         call.sendStatus({
           code: Status.UNKNOWN,
-          details: `Server method handler threw error ${
-            (err as Error).message
-          }`,
+          details: details,
           metadata: null,
         });
       }

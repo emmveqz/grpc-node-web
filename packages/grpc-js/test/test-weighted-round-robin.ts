@@ -22,26 +22,30 @@ import * as grpc from '../src';
 import { loadProtoFile } from './common';
 import { EchoServiceClient } from './generated/EchoService';
 import { ProtoGrpcType } from './generated/echo_service'
-import { WeightedRoundRobinLoadBalancingConfig } from '../src/load-balancer-weighted-round-robin';
+import {
+  WeightedPicker,
+  WeightedRoundRobinLoadBalancingConfig,
+  WeightedRoundRobinPicker,
+} from '../src/load-balancer-weighted-round-robin';
+import { PickArgs, PickResult, PickResultType } from '../src/picker';
 
 const protoFile = path.join(__dirname, 'fixtures', 'echo_service.proto');
 const EchoService = (loadProtoFile(protoFile) as unknown as ProtoGrpcType).EchoService;
 
 function makeNCalls(client: EchoServiceClient, count: number): Promise<{[serverId: string]: number}> {
-  return new Promise((resolve, reject) => {
-    const result: {[serverId: string]: number} = {};
-    function makeOneCall(callsLeft: number) {
-      if (callsLeft <= 0) {
-        resolve(result);
-      } else {
+  const result: {[serverId: string]: number} = {};
+  const promises: Promise<void>[] = [];
+  for (let index = 0; index < count; index++) {
+    promises.push(
+      new Promise<void>((resolve, reject) => {
         const deadline = new Date();
-        deadline.setMilliseconds(deadline.getMilliseconds() + 100);
-        const call= client.echo({}, {deadline}, (error, value) => {
+        deadline.setSeconds(deadline.getSeconds() + 2);
+        const call = client.echo({}, {deadline}, (error, value) => {
           if (error) {
             reject(error);
             return;
           }
-          makeOneCall(callsLeft - 1);
+          resolve();
         });
         call.on('metadata', metadata => {
           const serverEntry = metadata.get('server');
@@ -53,9 +57,60 @@ function makeNCalls(client: EchoServiceClient, count: number): Promise<{[serverI
             result[serverId] += 1;
           }
         });
+      })
+    );
+  }
+  return Promise.all(promises).then(() => result);
+}
+
+function warmupAllServers(client: EchoServiceClient, serverCount = 2): Promise<void> {
+  const seenServers = new Set<string>();
+  const deadline = new Date();
+  deadline.setSeconds(deadline.getSeconds() + 5);
+
+  return new Promise<void>((resolve, reject) => {
+    function sendNextCall() {
+      if (seenServers.size >= serverCount) {
+        resolve();
+        return;
       }
+      const call = client.echo({}, {deadline}, error => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        sendNextCall();
+      });
+      call.on('metadata', metadata => {
+        const serverEntry = metadata.get('server');
+        if (serverEntry.length > 0) {
+          const serverId = serverEntry[0] as string;
+          if (serverId) {
+            seenServers.add(serverId);
+          }
+        }
+      });
     }
-    makeOneCall(count);
+    sendNextCall();
+  });
+}
+
+function waitForPickerUpdate(client: EchoServiceClient, timeoutMs = 2000): Promise<void> {
+  const internalChannel = (client.getChannel() as any).internalChannel;
+  const initialPicker = internalChannel.currentPicker;
+  const startTime = Date.now();
+
+  return new Promise<void>((resolve, reject) => {
+    const checkPicker = () => {
+      if (internalChannel.currentPicker !== initialPicker) {
+        resolve();
+      } else if (Date.now() - startTime > timeoutMs) {
+        reject(new Error('Timed out waiting for WeightedRoundRobinPicker to update'));
+      } else {
+        setTimeout(checkPicker, 10);
+      }
+    };
+    checkPicker();
   });
 }
 
@@ -72,13 +127,60 @@ function createClient(ports: number[], serviceConfig: grpc.ServiceConfig) {
   return new EchoService(`ipv4:${ports.map(port => `127.0.0.1:${port}`).join(',')}`, grpc.credentials.createInsecure(), {'grpc.service_config': JSON.stringify(serviceConfig)});
 }
 
+function waitForClientReady(client: EchoServiceClient): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const deadline = new Date();
+    deadline.setSeconds(deadline.getSeconds() + 5);
+    client.waitForReady(deadline, error => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
 function asyncTimeout(delay: number): Promise<void> {
   return new Promise(resolve => {
     setTimeout(resolve, delay);
   });
 }
 
-describe('Weighted round robin LB policy', () => {
+function countPickerSelections(
+  weights: number[],
+  totalPicks: number
+): number[] {
+  const counts = new Array<number>(weights.length).fill(0);
+  const children: WeightedPicker[] = weights.map((weight, index) => ({
+    endpointName: `endpoint-${index}`,
+    weight,
+    picker: {
+      pick(): PickResult {
+        counts[index] += 1;
+        return {
+          pickResultType: PickResultType.COMPLETE,
+          subchannel: null,
+          status: null,
+          onCallStarted: null,
+          onCallEnded: null,
+        };
+      },
+    },
+  }));
+  const picker = new WeightedRoundRobinPicker(children, () => {});
+  const pickArgs: PickArgs = {
+    metadata: new grpc.Metadata(),
+    extraPickInfo: {},
+  };
+  for (let i = 0; i < totalPicks; i++) {
+    picker.pick(pickArgs);
+  }
+  return counts;
+}
+
+describe('Weighted round robin LB policy', function () {
+  this.timeout(process.platform === 'win32' ? 10000 : 5000);
   describe('Config parsing', () => {
     it('Should have default values with an empty object', () => {
       const config = WeightedRoundRobinLoadBalancingConfig.createFromJson({});
@@ -176,6 +278,36 @@ describe('Weighted round robin LB policy', () => {
       assert.strictEqual(config.getWeightUpdatePeriodMs(), 100);
     });
   });
+  describe('WeightedRoundRobinPicker', () => {
+    it('Should assign average weight period to unweighted endpoints with large weights', () => {
+      const counts = countPickerSelections([100, 100, 0], 300);
+      for (const count of counts) {
+        assert(
+          Math.abs(count - 100) <= 2,
+          `Expected ~100 picks each, got [${counts.join(', ')}]`
+        );
+      }
+    });
+    it('Should assign average weight period to unweighted endpoints with small weights', () => {
+      const counts = countPickerSelections([0.01, 0.01, 0], 300);
+      for (const count of counts) {
+        assert(
+          Math.abs(count - 100) <= 2,
+          `Expected ~100 picks each, got [${counts.join(', ')}]`
+        );
+      }
+    });
+    it('Should weight unweighted endpoints at the mean of mixed positive weights', () => {
+      // Mean of [200, 100] is 150 -> ratios 200:100:150 = 4:2:3
+      const counts = countPickerSelections([200, 100, 0], 900);
+      assert(
+        Math.abs(counts[0] - 400) <= 3 &&
+          Math.abs(counts[1] - 200) <= 3 &&
+          Math.abs(counts[2] - 300) <= 3,
+        `Expected ~[400, 200, 300], got [${counts.join(', ')}]`
+      );
+    });
+  });
   describe('Per-call metrics', () => {
     const server1Metrics = {
       qps: 0,
@@ -261,7 +393,8 @@ describe('Weighted round robin LB policy', () => {
     it('Should evenly balance among endpoints with no weight', async () => {
       const serviceConfig = createServiceConfig({});
       client = createClient([port1, port2], serviceConfig);
-      await makeNCalls(client, 10);
+      await waitForClientReady(client);
+      await warmupAllServers(client);
       const result = await makeNCalls(client, 30);
       assert(Math.abs(result['1'] - result['2']) < 3, `server1: ${result['1']}, server2: ${result[2]}`);
     });
@@ -271,12 +404,13 @@ describe('Weighted round robin LB policy', () => {
         weight_update_period: '0.1s'
       });
       client = createClient([port1, port2], serviceConfig);
+      await waitForClientReady(client);
       server1Metrics.qps = 3;
       server1Metrics.utilization = 1;
       server2Metrics.qps = 1;
       server2Metrics.utilization = 1;
-      await makeNCalls(client, 10);
-      await asyncTimeout(200);
+      await warmupAllServers(client);
+      await waitForPickerUpdate(client);
       const result = await makeNCalls(client, 40);
       assert(Math.abs(result['1'] - 30) < 3, `server1: ${result['1']}, server2: ${result['2']}`);
     });
@@ -324,14 +458,15 @@ describe('Weighted round robin LB policy', () => {
         error_utilization_penalty: 1
       });
       client = createClient([port1, port2], serviceConfig);
+      await waitForClientReady(client);
       server1Metrics.qps = 2;
       server1Metrics.utilization = 1;
       server1Metrics.eps = 0;
       server2Metrics.qps = 2;
       server2Metrics.utilization = 1;
       server2Metrics.eps = 2;
-      await makeNCalls(client, 10);
-      await asyncTimeout(100);
+      await warmupAllServers(client);
+      await waitForPickerUpdate(client);
       const result = await makeNCalls(client, 30);
       assert(Math.abs(result['1'] - 20) < 3, `server1: ${result['1']}, server2: ${result['2']}`);
     });
@@ -411,7 +546,8 @@ describe('Weighted round robin LB policy', () => {
         blackout_period: '0.01s'
       });
       client = createClient([port1, port2], serviceConfig);
-      await makeNCalls(client, 10);
+      await waitForClientReady(client);
+      await warmupAllServers(client);
       const result = await makeNCalls(client, 30);
       assert(Math.abs(result['1'] - result['2']) < 3, `server1: ${result['1']}, server2: ${result[2]}`);
     });
@@ -423,12 +559,13 @@ describe('Weighted round robin LB policy', () => {
         weight_update_period: '0.1s'
       });
       client = createClient([port1, port2], serviceConfig);
+      await waitForClientReady(client);
       server1MetricRecorder.setQpsMetric(3);
       server1MetricRecorder.setApplicationUtilizationMetric(1);
       server2MetricRecorder.setQpsMetric(1);
       server2MetricRecorder.setApplicationUtilizationMetric(1);
-      await makeNCalls(client, 10);
-      await asyncTimeout(200);
+      await warmupAllServers(client);
+      await waitForPickerUpdate(client);
       const result = await makeNCalls(client, 40);
       assert(Math.abs(result['1'] - 30) < 3, `server1: ${result['1']}, server2: ${result['2']}`);
     });
